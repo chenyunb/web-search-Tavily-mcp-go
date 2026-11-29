@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Existing v* tag at the selected commit. Leave blank to package only.'
+        description: 'Release tag (e.g. v0.0.1-beta.1). Leave blank to package only.'
         required: false
         type: string
+      prerelease:
+        description: 'Publish as a pre-release'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -87,13 +91,15 @@ jobs:
     needs: package
     if: inputs.release_tag != ''
     runs-on: ubuntu-latest
+    concurrency:
+      group: tavily-release-${{ inputs.release_tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          persist-credentials: false
 
       - uses: actions/download-artifact@v4
         with:
@@ -106,19 +112,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          if [[ "$RELEASE_TAG" != v* ]] || ! git check-ref-format "refs/tags/$RELEASE_TAG"; then
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if [[ "$RELEASE_TAG" != v* ]] || ! git check-ref-format "$tag_ref"; then
             echo 'Enter a valid release tag starting with v.' >&2
             exit 1
           fi
-          tag_commit=$(git rev-parse --verify "refs/tags/$RELEASE_TAG^{commit}")
-          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
-            echo 'The release tag must point to the commit used for this build.' >&2
-            exit 1
-          fi
           (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          # Push without force so an existing tag cannot be moved to a different commit.
+          if git show-ref --verify --quiet "$tag_ref"; then
+            if ! tag_commit=$(git rev-parse --verify --quiet "$tag_ref^{commit}") || [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+              echo "Tag $RELEASE_TAG already exists away from this build's commit. Select that commit or use another tag." >&2
+              exit 1
+            fi
+          else
+            git push origin "$GITHUB_SHA:$tag_ref"
+          fi
+
           if gh release view -- "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload --clobber -- "$RELEASE_TAG" dist/*
+            gh release edit --draft=false --prerelease="$PRERELEASE" -- "$RELEASE_TAG"
           else
-            gh release create --verify-tag --generate-notes -- "$RELEASE_TAG" dist/*
+            gh release create --verify-tag --generate-notes --prerelease="$PRERELEASE" -- "$RELEASE_TAG" dist/*
           fi
